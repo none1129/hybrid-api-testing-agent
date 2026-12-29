@@ -36,6 +36,7 @@ except Exception:  # pragma: no cover - dotenv 缺失时降级
 
 GENERATED_TESTS_DIR = "generated_tests"
 REPORTS_DIR = "reports"
+ALLURE_RESULTS_DIR = os.path.join(REPORTS_DIR, "allure-results")
 BACKUP_DIR = os.path.join(GENERATED_TESTS_DIR, ".backups")
 AUDIT_LOG_PATH = os.path.join(BACKUP_DIR, "audit.jsonl")
 BUG_REPORTS_DIR = os.path.join(REPORTS_DIR, "bug_reports")
@@ -43,6 +44,11 @@ JUNIT_XML_NAME = "pytest_result.xml"
 TEST_REPORT_NAME = "test_report.json"
 AGENT_REPORT_NAME = "agent_report.json"
 REAL_LLM_REPORT_NAME = "real_llm_e2e_report.json"
+WORKFLOW_CASES_NAME = "workflow_cases.json"
+SCHEMATHESIS_REPORT_NAME = "schemathesis_report.json"
+HYBRID_REPORT_NAME = "hybrid_report.json"
+AGENT_TRACE_NAME = "agent_trace.jsonl"
+TRIAGE_REPORT_NAME = "triage_report.json"
 
 
 # ---------- 被测服务常量 ----------
@@ -75,10 +81,17 @@ LLM_TEMPERATURE_CASES = 0.3
 LLM_TEMPERATURE_ANALYSIS = 0.2
 LLM_TEMPERATURE_REPAIR = 0.2
 
-# LLM 输出 token 上限（用例 JSON 较长，过小会被截断导致非法 JSON）
+# LLM 输出 token 上限（用例 JSON 较长，推理模型含 reasoning_tokens，过小会被截断导致非法 JSON）
 LLM_MAX_TOKENS_CASES = 8192
-LLM_MAX_TOKENS_ANALYSIS = 2048
-LLM_MAX_TOKENS_REPAIR = 4096
+LLM_MAX_TOKENS_WORKFLOWS = 16384
+LLM_MAX_TOKENS_ANALYSIS = 4096
+LLM_MAX_TOKENS_REPAIR = 8192
+
+# 默认 VAmPI SUT 路径与端口（支持通过环境变量覆盖）
+DEFAULT_VAMPI_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(os.path.dirname(__file__)), "..", "VAmPI")
+)
+DEFAULT_VAMPI_PORT = 5005
 
 
 # ---------- 环境变量读取 ----------

@@ -11,6 +11,11 @@ httpx==0.28.1
 # --- Stage 3 生成测试 / Stage 4 执行 ---
 requests==2.34.2
 pytest==9.1.1
+pytest-xdist==3.9.0
+allure-pytest==2.16.2
+
+# --- Engine B 契约模糊测试 ---
+schemathesis==4.36.5
 
 # --- Stage 2 DeepSeek（OpenAI-compatible）---
 openai==2.40.0

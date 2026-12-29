@@ -13,13 +13,18 @@ __pycache__/
 build/
 dist/
 
-# pytest
+# pytest & schemathesis cache
 .pytest_cache/
 .pytest_tmp/
+.schemathesis/
 
 # runtime outputs (每次运行产物，不入库)
 reports/*.xml
+reports/*.ndjson
+reports/*.jsonl
+reports/allure-results/
 reports/bug_reports/
+reports/vampi_*/
 generated_tests/.backups/
 
 # OS
