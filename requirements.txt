@@ -17,6 +17,9 @@ allure-pytest==2.16.2
 # --- Engine B 契约模糊测试 ---
 schemathesis==4.36.5
 
+# --- 模块 3 AI 原生 MCP Server ---
+fastmcp==4.2.12
+
 # --- Stage 2 DeepSeek（OpenAI-compatible）---
 openai==2.40.0
 python-dotenv==1.2.2

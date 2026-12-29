@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "hybrid-api-testing-agent": {
+      "command": "python",
+      "args": ["-m", "ai_testing_agent.mcp_server"],
+      "env": {
+        "OPENAI_API_KEY": "${OPENAI_API_KEY}",
+        "OPENAI_BASE_URL": "https://api.deepseek.com/v1",
+        "MODEL_NAME": "deepseek-flash"
+      }
+    }
+  }
+}

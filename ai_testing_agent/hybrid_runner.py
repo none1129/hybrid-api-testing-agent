@@ -35,6 +35,7 @@ from .trace_logger import AgentTracer, summarize_trace
 from .agent_orchestrator import triage_hybrid_report
 from .db_verifier import resolve_vampi_db_path
 from .idempotency_tester import run_vampi_idempotency_suite
+from .git_diff_analyzer import analyze_git_diff_impact
 
 
 _TAG_RE = re.compile(r"\[(WF_ID|CATEGORY|STEP|STATUS|CURL)=([^\]]+)\]")
@@ -163,6 +164,7 @@ def run_hybrid_pipeline(
     sut_db_path: str | None = None,
     run_idempotency: bool = False,
     idempotency_concurrency: int = 5,
+    include_paths: list[str] | None = None,
 ) -> dict:
     """
     执行双引擎混合 API 测试流水线，返回 unified hybrid report dict 并持久化到 report_dir/hybrid_report.json。
@@ -207,6 +209,15 @@ def run_hybrid_pipeline(
         if workflow_suite_override is not None:
             from .workflow_case_generator import validate_workflow_suite
             cleaned, rejected = validate_workflow_suite(workflow_suite_override, openapi_schema)
+            if include_paths:
+                inc_set = set(include_paths)
+                cleaned["workflows"] = [
+                    wf for wf in cleaned["workflows"]
+                    if any(
+                        (s.get("openapi_route") or s.get("path")) in inc_set
+                        for s in wf.get("steps") or []
+                    )
+                ]
             engine_a_meta = {
                 "suite": cleaned,
                 "rejected_workflows": rejected,
@@ -232,6 +243,7 @@ def run_hybrid_pipeline(
                 rag_context=rag_ctx,
                 include_security=True,
                 llm_call=llm_call,
+                include_paths=include_paths,
             )
             engine_a_meta["rag_used"] = rag_used
             usage = engine_a_meta.get("usage") or {}
@@ -317,6 +329,7 @@ def run_hybrid_pipeline(
             allure_dir=target_allure,
             headers=auth_headers,
             exclude_paths=exclude_paths,
+            include_paths=include_paths,
             max_examples=max_examples,
             seed=seed,
             phases=schemathesis_phases,
@@ -341,6 +354,10 @@ def run_hybrid_pipeline(
         engine_b_result=engine_b_result,
         allure_dir=target_allure,
     )
+    hybrid_report["scope_filter"] = {
+        "targeted": bool(include_paths),
+        "include_paths": list(include_paths or []),
+    }
 
     if run_idempotency:
         _maybe_reset()
@@ -405,12 +422,34 @@ def main():
     parser.add_argument("--workers", default=None, help="pytest-xdist 并发数（如 auto 或 4）")
     parser.add_argument("--sut-db", default=None, help="被测 SQLite 数据库路径（用于落库校验与自动清理）")
     parser.add_argument("--idempotency", action="store_true", help="开启异步并发写接口幂等性检测")
+    parser.add_argument("--include-path", action="append", default=None, help="定向测试的 OpenAPI 路径（可多次指定）")
+    parser.add_argument("--git-diff-repo", default=None, help="启用 Git Diff 精准触发：指定被测代码 Git 仓库目录")
+    parser.add_argument("--base-ref", default="HEAD~1", help="Git Diff 基准分支/提交")
+    parser.add_argument("--head-ref", default="HEAD", help="Git Diff 目标分支/提交")
     args = parser.parse_args()
+
+    def _resolve_include_paths(openapi_src: str) -> list[str] | None:
+        paths = list(args.include_path or [])
+        if args.git_diff_repo:
+            diff_res = analyze_git_diff_impact(
+                openapi_source=openapi_src,
+                repo_path=args.git_diff_repo,
+                base_ref=args.base_ref,
+                head_ref=args.head_ref,
+            )
+            print(
+                f"[GitDiff] 变更接口 {len(diff_res['direct_changed_endpoints'])}/"
+                f"{diff_res['total_operations']}（缩减 {diff_res['scope_reduction_pct']}%）: "
+                f"{diff_res['direct_changed_endpoints']}"
+            )
+            paths.extend(diff_res["include_paths"])
+        return sorted(set(paths)) if paths else None
 
     if args.vampi:
         with vampi_server(vampi_dir=args.vampi_dir, port=args.port, vulnerable=args.vulnerable) as base_url:
             openapi_src = args.openapi or f"{base_url}/openapi.json"
             sut_db = args.sut_db or resolve_vampi_db_path(args.vampi_dir)
+            inc_paths = _resolve_include_paths(openapi_src)
             print(f"[Hybrid] VAmPI 就绪: {base_url} (vulnerable={args.vulnerable})")
             report = run_hybrid_pipeline(
                 openapi_source=openapi_src,
@@ -423,10 +462,12 @@ def main():
                 workers=args.workers,
                 sut_db_path=sut_db,
                 run_idempotency=args.idempotency,
+                include_paths=inc_paths,
             )
     else:
         if not args.openapi or not args.base_url:
             parser.error("非 --vampi 模式必须同时提供 --openapi 与 --base-url")
+        inc_paths = _resolve_include_paths(args.openapi)
         report = run_hybrid_pipeline(
             openapi_source=args.openapi,
             base_url=args.base_url,
@@ -438,6 +479,7 @@ def main():
             workers=args.workers,
             sut_db_path=args.sut_db,
             run_idempotency=args.idempotency,
+            include_paths=inc_paths,
         )
 
     print("\n========== Hybrid Testing Summary ==========")

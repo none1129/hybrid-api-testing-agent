@@ -158,14 +158,34 @@ def _flatten_schema_fields(schema: Any, prefix: str = "", depth: int = 0) -> dic
     return out
 
 
-def build_compact_openapi_summary(openapi_schema: dict,
-                                  dependency_graph: dict | None = None) -> dict:
-    """将 OpenAPI Schema 压缩为高信噪比结构摘要，大幅节省 Token 同时保留全部关键契约"""
+def build_compact_openapi_summary(
+    openapi_schema: dict,
+    dependency_graph: dict | None = None,
+    include_paths: list[str] | None = None,
+) -> dict:
+    """将 OpenAPI Schema 压缩为高信噪比结构摘要，大幅节省 Token 同时保留全部关键契约；
+    若指定 include_paths，仅聚焦受影响接口及其前置认证/生产端点。"""
     interfaces = parse_openapi(openapi_schema)
     dep = dependency_graph or build_api_dependency_graph(openapi_schema)
 
+    allowed_paths: set[str] | None = None
+    if include_paths:
+        allowed_paths = set(include_paths)
+        # 自动保留认证前置端点（register/login）和资源生产者端点，保证多步工作流可执行
+        for ep in dep.get("auth_endpoints") or []:
+            allowed_paths.add(ep["path"])
+        for ch in dep.get("resource_chains") or []:
+            cons = ch.get("consumer", "")
+            prod = ch.get("producer", "")
+            cons_path = cons.split(" ", 1)[1] if " " in cons else cons
+            prod_path = prod.split(" ", 1)[1] if " " in prod else prod
+            if cons_path in allowed_paths and prod_path:
+                allowed_paths.add(prod_path)
+
     ops = []
     for it in interfaces:
+        if allowed_paths is not None and it["path"] not in allowed_paths:
+            continue
         body_schema = (
             (it.get("request_body") or {})
             .get("content", {})
@@ -546,26 +566,22 @@ def generate_workflow_suite(
     include_security: bool = True,
     llm_call=None,
     max_retries: int = 1,
+    include_paths: list[str] | None = None,
 ) -> dict:
     """
     从 OpenAPI 规范生成并校验多接口有状态 & 安全测试工作流套件。
-
-    返回 dict:
-      {
-        "suite": {suite_name, workflows: [...]},
-        "rejected_workflows": [...],
-        "dependency_graph": {...},
-        "usage": {model, prompt_tokens, completion_tokens, total_tokens, latency_ms, calls},
-        "generated_count": int,
-        "valid_count": int,
-        "rejected_count": int,
-      }
+    支持传入 include_paths（如来自 Git Diff 精准触发）将生成范围限定在变更接口及其依赖链。
     """
     dep = dependency_graph or build_api_dependency_graph(openapi_schema)
-    compact = build_compact_openapi_summary(openapi_schema, dep)
+    compact = build_compact_openapi_summary(openapi_schema, dep, include_paths=include_paths)
     sys_prompt, usr_prompt = build_workflow_prompts(
         compact, rag_context=rag_context, include_security=include_security
     )
+    if include_paths:
+        usr_prompt += (
+            f"\n\n【增量回归聚焦】本次变更仅涉及以下核心路径：{include_paths}，"
+            "请围绕这些路径（可调用摘要中的认证/生产前置接口）设计精简高价值工作流（2~5 条即可）。"
+        )
 
     caller = llm_call or call_llm_with_usage
     total_usage = {
