@@ -25,6 +25,9 @@ reports/*.jsonl
 reports/allure-results/
 reports/bug_reports/
 reports/vampi_*/
+reports/eval/
+reports/ci_gate/
+reports/mcp_*/
 generated_tests/.backups/
 
 # OS
