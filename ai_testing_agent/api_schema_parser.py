@@ -13,7 +13,13 @@ API Schema 解析器 - AI 测试流水线第一阶段
 本阶段不涉及 LLM / RAG / 测试用例生成 / Agent 调度。
 """
 
+import os
+import re
+import json
 from typing import Any, List
+
+import httpx
+import yaml
 
 
 # 合法的 HTTP 方法（小写）。用白名单过滤，避免把 summary/description
@@ -141,7 +147,7 @@ def parse_openapi(openapi_schema: dict) -> list[dict]:
             # 合并 path 级别 + operation 级别的 parameters
             all_params = (path_level_params or []) + (operation.get("parameters", []) or [])
 
-            interfaces.append({
+            item = {
                 "path": path,
                 "method": key.lower().upper(),
                 "summary": operation.get("summary", ""),
@@ -149,7 +155,15 @@ def parse_openapi(openapi_schema: dict) -> list[dict]:
                 "parameters": _parse_parameters(all_params, root),
                 "request_body": _parse_request_body(operation.get("requestBody"), root),
                 "responses": _parse_responses(operation.get("responses", {}), root),
-            })
+            }
+            if "security" in operation:
+                item["security"] = operation.get("security", [])
+            if "tags" in operation:
+                item["tags"] = operation.get("tags", [])
+            if "operationId" in operation:
+                item["operation_id"] = operation.get("operationId", "")
+
+            interfaces.append(item)
 
     return interfaces
 
@@ -171,6 +185,211 @@ def extract_openapi_from_app(app) -> list[dict]:
 
     schema = app.openapi()
     return parse_openapi(schema)
+
+
+def load_openapi_spec(source: str, timeout: float = 15.0) -> dict:
+    """
+    从本地 JSON/YAML 文件或 HTTP(S) URL 加载原始 OpenAPI Schema 字典。
+
+    参数:
+        source: 本地文件路径（.yml/.yaml/.json）或 OpenAPI URL
+        timeout: HTTP 请求超时秒数
+
+    返回:
+        原始 OpenAPI dict
+    """
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError("source 必须是非空文件路径或 URL")
+
+    src = source.strip()
+    if src.startswith(("http://", "https://")):
+        resp = httpx.get(src, timeout=timeout, follow_redirects=True)
+        resp.raise_for_status()
+        content_type = resp.headers.get("content-type", "").lower()
+        text = resp.text
+        if "json" in content_type or text.lstrip().startswith("{"):
+            data = resp.json()
+        else:
+            data = yaml.safe_load(text)
+    else:
+        if not os.path.exists(src):
+            raise FileNotFoundError(f"OpenAPI 规范文件不存在: {src}")
+        with open(src, "r", encoding="utf-8") as f:
+            raw = f.read()
+        if src.lower().endswith(".json"):
+            data = json.loads(raw)
+        else:
+            data = yaml.safe_load(raw)
+
+    if not isinstance(data, dict):
+        raise ValueError("加载到的 OpenAPI 规范必须是 dict")
+    return data
+
+
+def extract_security_schemes(openapi_schema: dict) -> dict:
+    """提取 OpenAPI components.securitySchemes 与全局 security 定义"""
+    if not isinstance(openapi_schema, dict):
+        return {"schemes": {}, "global_security": []}
+    components = openapi_schema.get("components") or {}
+    schemes = components.get("securitySchemes") or {}
+    global_security = openapi_schema.get("security") or []
+    return {
+        "schemes": schemes if isinstance(schemes, dict) else {},
+        "global_security": global_security if isinstance(global_security, list) else [],
+    }
+
+
+def _collect_schema_fields(schema: Any, depth: int = 0) -> set[str]:
+    """递归提取 JSON Schema 中所有 properties 字段名"""
+    if depth > 6 or not isinstance(schema, dict):
+        return set()
+    fields: set[str] = set()
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        for name, sub in props.items():
+            fields.add(str(name))
+            fields.update(_collect_schema_fields(sub, depth + 1))
+    items = schema.get("items")
+    if isinstance(items, dict):
+        fields.update(_collect_schema_fields(items, depth + 1))
+    return fields
+
+
+def _extract_response_fields(iface: dict) -> set[str]:
+    fields: set[str] = set()
+    for status, resp in (iface.get("responses") or {}).items():
+        if not str(status).startswith("2"):
+            continue
+        content = resp.get("content") or {}
+        for media in content.values():
+            if isinstance(media, dict):
+                fields.update(_collect_schema_fields(media.get("schema")))
+    return fields
+
+
+def _extract_request_fields(iface: dict) -> set[str]:
+    content = (iface.get("request_body") or {}).get("content") or {}
+    fields: set[str] = set()
+    for media in content.values():
+        if isinstance(media, dict):
+            fields.update(_collect_schema_fields(media.get("schema")))
+    return fields
+
+
+def build_api_dependency_graph(openapi_schema: dict) -> dict:
+    """
+    基于 OpenAPI 规范自动构建接口鉴权拓扑与资源依赖图：
+    - auth_endpoints: 注册 / 登录 / 签发 Token 的接口
+    - protected_endpoints: 声明了 security 的受保护接口
+    - reset_endpoints: 数据库初始化/重置类接口（如 /createdb）
+    - debug_endpoints: 疑似调试/内部信息暴露接口（如 /_debug）
+    - resource_chains: 生产者 -> 消费者链路（例如 POST /books/v1 -> GET /books/v1/{book_title}）
+    """
+    interfaces = parse_openapi(openapi_schema)
+    sec_info = extract_security_schemes(openapi_schema)
+    has_global_sec = bool(sec_info["global_security"])
+
+    auth_endpoints: list[dict] = []
+    protected_endpoints: list[dict] = []
+    reset_endpoints: list[dict] = []
+    debug_endpoints: list[dict] = []
+    producers: list[dict] = []
+    consumers: list[dict] = []
+
+    token_keywords = ("token", "auth_token", "access_token", "jwt")
+    reset_keywords = ("createdb", "reset", "seed", "initdb")
+
+    for iface in interfaces:
+        method = iface["method"]
+        path = iface["path"]
+        lower_path = path.lower()
+        summary = (iface.get("summary") or "").lower()
+        req_fields = _extract_request_fields(iface)
+        resp_fields = _extract_response_fields(iface)
+        path_params = [
+            p["name"] for p in (iface.get("parameters") or []) if p.get("in") == "path"
+        ]
+
+        # 鉴权要求判定
+        op_sec = iface.get("security")
+        requires_auth = bool(op_sec) if op_sec is not None else has_global_sec
+        if requires_auth:
+            protected_endpoints.append({
+                "method": method,
+                "path": path,
+                "security": op_sec if op_sec is not None else sec_info["global_security"],
+                "path_params": path_params,
+            })
+
+        # 注册 / 登录 / Token 签发接口识别
+        is_token_issuer = any(k in f.lower() for f in resp_fields for k in token_keywords)
+        is_register = ("register" in lower_path or "signup" in lower_path) and method == "POST"
+        is_login = ("login" in lower_path or "signin" in lower_path or is_token_issuer) and method == "POST"
+        if is_register or is_login:
+            token_fields = [f for f in sorted(resp_fields) if any(k in f.lower() for k in token_keywords)]
+            auth_endpoints.append({
+                "role": "register" if is_register and not is_login else "login",
+                "method": method,
+                "path": path,
+                "request_fields": sorted(req_fields),
+                "token_fields": token_fields,
+            })
+
+        # 重置 / 初始化接口识别
+        if any(k in lower_path for k in reset_keywords):
+            reset_endpoints.append({"method": method, "path": path, "summary": iface.get("summary", "")})
+
+        # 调试 / 内部接口识别
+        if "debug" in lower_path or "debug" in summary:
+            debug_endpoints.append({
+                "method": method,
+                "path": path,
+                "response_fields": sorted(resp_fields),
+            })
+
+        # 资源生产者 vs 消费者识别
+        if method == "POST" and (req_fields or resp_fields):
+            producers.append({
+                "method": method,
+                "path": path,
+                "fields": req_fields | resp_fields,
+                "requires_auth": requires_auth,
+            })
+        if path_params:
+            consumers.append({
+                "method": method,
+                "path": path,
+                "path_params": path_params,
+                "requires_auth": requires_auth,
+            })
+
+    # 构建生产者 -> 消费者边
+    resource_chains: list[dict] = []
+    for prod in producers:
+        prod_prefix = prod["path"].rstrip("/")
+        for cons in consumers:
+            shared = sorted(set(cons["path_params"]) & prod["fields"])
+            same_prefix = cons["path"].startswith(prod_prefix + "/")
+            # 例如 /users/v1/register 产出 username -> /users/v1/{username}/* 消费 username
+            if shared or same_prefix:
+                resource_chains.append({
+                    "producer": f"{prod['method']} {prod['path']}",
+                    "consumer": f"{cons['method']} {cons['path']}",
+                    "shared_params": shared or cons["path_params"],
+                    "consumer_requires_auth": cons["requires_auth"],
+                })
+
+    return {
+        "title": (openapi_schema.get("info") or {}).get("title", ""),
+        "version": (openapi_schema.get("info") or {}).get("version", ""),
+        "total_operations": len(interfaces),
+        "security_schemes": sec_info["schemes"],
+        "auth_endpoints": auth_endpoints,
+        "protected_endpoints": protected_endpoints,
+        "reset_endpoints": reset_endpoints,
+        "debug_endpoints": debug_endpoints,
+        "resource_chains": resource_chains,
+    }
 
 
 if __name__ == "__main__":
