@@ -1,38 +1,36 @@
 # -*- coding: utf-8 -*-
 """
-失败分析器 - AI 测试流水线第五阶段
+失败分析与真假接口 Bug 归因器 - AI 测试流水线第五阶段（模块 2 升级版）
 
-功能：对 pytest 失败用例进行分类与根因分析
-
-设计原则：
-1. 先做确定性预检（deterministic pre-check），命中即直接输出，不调用 LLM
-2. 确定性无法判定时，再调用 DeepSeek/OpenAI-compatible API
-3. 强制结构化 JSON 输出，category 只能取限定值
-4. 不允许仅凭一次失败断言接口 Bug；证据不足必须输出 unknown
-5. repair_allowed 只对 test_code_error 且根因明确时为 True
-
-失败分类：
-- test_code_error：测试代码本身有问题（SyntaxError/IndentationError/NameError/ImportError/请求代码错误）
-- api_defect：接口实际行为与接口定义/明确预期不一致（需充分证据）
-- test_data_error：测试输入数据本身不合理或与已知约束冲突
-- environment_error：连接被拒/超时/服务未启动/DNS/网络/缺依赖/环境变量缺失
-- unknown：证据不足，不能可靠判断
+功能：
+1. 确定性预检优先（命中即直接输出，避免不必要的 LLM 幻觉与 Token 消耗）：
+   - 环境类错误（ConnectionError / Timeout / DNS） -> environment_error
+   - 测试代码错误（SyntaxError / IndentationError / NameError / ImportError） -> test_code_error
+   - Engine A 工作流高置信真接口缺陷（5xx 服务端崩溃、BOLA/BFLA/Mass Assignment/SQLi/
+     Enumeration/Data Exposure 安全契约违背） -> api_defect（强制 repair_allowed=False）
+2. 确定性无法判定时，调用 DeepSeek 进行结构化归因。
+3. 自动提取或合成可一键复现的 `curl` 命令（extract_or_build_curl）。
+4. 新增 Engine B Schemathesis 缺陷归因器（analyze_schemathesis_finding），
+   明确区分 5xx 崩溃 / 响应 Schema 违背 / OpenAPI 规范漂移。
 """
 
+import re
 import json
+import shlex
+from urllib.parse import quote, urlencode
 
 from . import config
 
 
 VALID_CATEGORIES = set(config.CATEGORIES)
 
-
-# ---------- 确定性预检 ----------
+_WORKFLOW_TAG_RE = re.compile(r"\[(WF_ID|CATEGORY|STEP|STATUS|CURL)=([^\]]+)\]")
 
 # 环境类错误特征（小写匹配）
 _ENV_PATTERNS = [
     "connectionerror",
     "connection refused",
+    "connecterror",
     "readtimeout",
     "read timeout",
     "connecttimeouterror",
@@ -44,8 +42,8 @@ _ENV_PATTERNS = [
     "name or service not known",
     "nodename nor servname",
     "failed to establish a new connection",
-    "errno 111",            # connection refused (linux)
-    "errno 10061",          # connection refused (windows)
+    "errno 111",
+    "errno 10061",
     "temporary failure in name resolution",
 ]
 
@@ -57,6 +55,104 @@ _CODE_PATTERNS = [
     ("importerror", "ImportError"),
     ("modulenotfounderror", "ModuleNotFoundError"),
 ]
+
+# 高置信安全/语义接口缺陷类别（来自 Engine A 工作流标签）
+_SECURITY_BUG_CATEGORIES = {
+    "bola": ("critical", "跨用户对象级越权（BOLA）"),
+    "bfla": ("critical", "功能级越权（BFLA）"),
+    "mass_assignment": ("critical", "批量赋值提权（Mass Assignment）"),
+    "input_validation": ("critical", "输入校验/注入防护失效"),
+    "data_exposure": ("high", "敏感信息/调试数据泄露"),
+    "enumeration": ("medium", "账号/密码错误提示可枚举"),
+}
+
+
+# ---------- 复现 cURL 提取与合成 ----------
+
+def extract_workflow_tags(failure: dict) -> dict[str, str]:
+    """从 Engine A 工作流失败信息中提取结构化标签"""
+    blob = str(failure.get("message") or "") + "\n" + str(failure.get("traceback") or "")
+    return dict(_WORKFLOW_TAG_RE.findall(blob))
+
+
+def build_curl_from_test_case(
+    test_case: dict | None,
+    api_spec: dict | None = None,
+    base_url: str | None = None,
+) -> str:
+    """当失败日志未直接携带 curl 时，根据 test_case + api_spec 确定性合成可复现 curl 命令"""
+    if not isinstance(test_case, dict):
+        return ""
+    req = test_case.get("request")
+    if not isinstance(req, dict):
+        return ""
+
+    api_path = ""
+    method = "GET"
+    if isinstance(api_spec, dict):
+        api_path = str(api_spec.get("api") or api_spec.get("path") or "")
+        method = str(api_spec.get("method") or "GET").upper()
+    if not api_path:
+        api_path = str(test_case.get("api") or test_case.get("path") or "")
+    if not api_path:
+        return ""
+
+    path_params = req.get("path_params") or {}
+    query_params = req.get("query_params") or {}
+    headers = req.get("headers") or {}
+    body = req.get("body")
+
+    resolved_path = api_path
+    if isinstance(path_params, dict):
+        for k, v in path_params.items():
+            resolved_path = resolved_path.replace("{" + str(k) + "}", quote(str(v), safe=""))
+
+    host = (base_url or config.get_test_base_url()).rstrip("/")
+    full_url = host + "/" + resolved_path.lstrip("/")
+    if isinstance(query_params, dict) and query_params:
+        sep = "&" if "?" in full_url else "?"
+        full_url = full_url + sep + urlencode(query_params, doseq=True)
+
+    parts = ["curl", "-i", "-X", method, shlex.quote(full_url)]
+    if isinstance(headers, dict):
+        for hk, hv in headers.items():
+            parts.extend(["-H", shlex.quote(f"{hk}: {hv}")])
+    if body is not None and body != {}:
+        if not any(k.lower() == "content-type" for k in (headers or {})):
+            parts.extend(["-H", shlex.quote("Content-Type: application/json")])
+        parts.extend(["-d", shlex.quote(json.dumps(body, ensure_ascii=False))])
+    return " ".join(parts)
+
+
+def extract_or_build_curl(
+    failure: dict,
+    test_case: dict | None = None,
+    api_spec: dict | None = None,
+    base_url: str | None = None,
+) -> str:
+    """优先从失败信息直接提取真实执行过的 curl，否则由 test_case + api_spec 合成"""
+    if isinstance(failure, dict) and failure.get("curl_command"):
+        return str(failure["curl_command"])
+    tags = extract_workflow_tags(failure or {})
+    if tags.get("CURL"):
+        return tags["CURL"]
+    return build_curl_from_test_case(test_case, api_spec=api_spec, base_url=base_url)
+
+
+# ---------- 规范化 ----------
+
+def _infer_attribution(category: str, bug_type: str = "") -> str:
+    if category == "api_defect":
+        if bug_type == "openapi_spec_drift":
+            return "spec_drift"
+        return "true_api_bug"
+    if category == "test_code_error":
+        return "test_code_bug"
+    if category == "test_data_error":
+        return "test_data_bug"
+    if category == "environment_error":
+        return "environment_issue"
+    return "inconclusive"
 
 
 def _normalize_analysis(result: dict) -> dict:
@@ -87,25 +183,42 @@ def _normalize_analysis(result: dict) -> dict:
     if category != "test_code_error":
         repair_allowed = False
 
+    bug_type = str(result.get("bug_type", "") or "")
+    severity = str(result.get("severity", "medium" if category == "api_defect" else "low") or "low")
+    curl_command = str(result.get("curl_command", "") or "")
+    attribution = str(result.get("attribution") or _infer_attribution(category, bug_type))
+
     return {
         "category": category,
+        "attribution": attribution,
+        "bug_type": bug_type,
+        "severity": severity,
         "confidence": confidence,
         "root_cause": root_cause,
         "evidence": evidence,
         "recommended_action": recommended_action,
         "repair_allowed": repair_allowed,
+        "curl_command": curl_command,
     }
 
 
-def _deterministic_analysis(failure: dict, test_code: str):
-    """
-    确定性预检：基于 traceback 关键字命中直接判定
+# ---------- 确定性预检 ----------
 
-    命中返回规范化 dict，未命中返回 None
+def _deterministic_analysis(
+    failure: dict,
+    test_code: str,
+    test_case: dict | None = None,
+    api_spec: dict | None = None,
+    base_url: str | None = None,
+):
+    """
+    确定性预检：基于 traceback 关键字与 Engine A 结构化标签直接判定。
+    命中返回规范化 dict，未命中返回 None。
     """
     message = str(failure.get("message") or "")
     traceback = str(failure.get("traceback") or "")
     blob = (message + "\n" + traceback).lower()
+    curl_cmd = extract_or_build_curl(failure, test_case=test_case, api_spec=api_spec, base_url=base_url)
 
     # 1. 环境错误优先（连接类）
     for pat in _ENV_PATTERNS:
@@ -117,6 +230,7 @@ def _deterministic_analysis(failure: dict, test_code: str):
                 "evidence": [f"traceback 命中: {pat}"],
                 "recommended_action": "检查被测服务是否启动、网络/DNS、环境变量(TEST_BASE_URL)、依赖是否安装",
                 "repair_allowed": False,
+                "curl_command": curl_cmd,
             })
 
     # 2. 测试代码错误（语法/缩进/命名/导入）
@@ -127,11 +241,133 @@ def _deterministic_analysis(failure: dict, test_code: str):
                 "confidence": 0.92,
                 "root_cause": f"检测到测试代码错误: {name}",
                 "evidence": [f"traceback 命中 {name}"],
-                "recommended_action": "修正测试代码中的语法/命名/导入错误",
+                "recommended_action": "修正测试代码中的语法/命名/导入错误（经 AST 防作弊护栏验证）",
                 "repair_allowed": True,
+                "curl_command": curl_cmd,
             })
 
-    return None  # 确定性预检未命中
+    # 3. Engine A 工作流高置信真接口缺陷归因（5xx / 安全语义契约违背）
+    tags = extract_workflow_tags(failure)
+    if tags:
+        wf_id = tags.get("WF_ID", "")
+        wf_cat = tags.get("CATEGORY", "").lower()
+        step_name = tags.get("STEP", "")
+        status_str = tags.get("STATUS", "")
+        status_code = int(status_str) if status_str.isdigit() else None
+
+        if status_code is not None and status_code >= 500:
+            return _normalize_analysis({
+                "category": "api_defect",
+                "bug_type": "server_error_5xx",
+                "severity": "critical",
+                "confidence": 0.95,
+                "root_cause": f"接口在工作流 {wf_id} 步骤「{step_name}」返回服务端内部错误 HTTP {status_code}",
+                "evidence": [
+                    f"workflow={wf_id}",
+                    f"step={step_name}",
+                    f"status_code={status_code}",
+                    message[:260],
+                ],
+                "recommended_action": "确认服务端未捕获异常并修复，禁止修改测试断言；可使用附带 cURL 一键复现",
+                "repair_allowed": False,
+                "curl_command": curl_cmd,
+            })
+
+        if wf_cat in _SECURITY_BUG_CATEGORIES:
+            sev, desc = _SECURITY_BUG_CATEGORIES[wf_cat]
+            return _normalize_analysis({
+                "category": "api_defect",
+                "bug_type": wf_cat,
+                "severity": sev,
+                "confidence": 0.92,
+                "root_cause": f"检测到真实接口安全/业务缺陷：{desc}（{wf_id} / {step_name}）",
+                "evidence": [
+                    f"workflow={wf_id}",
+                    f"category={wf_cat}",
+                    f"step={step_name}",
+                    f"status_code={status_code}",
+                    message[:260],
+                ],
+                "recommended_action": f"修复服务端 {desc} 缺陷并回归验证，严禁通过改写测试断言掩盖漏洞",
+                "repair_allowed": False,
+                "curl_command": curl_cmd,
+            })
+
+    return None
+
+
+# ---------- Schemathesis 缺陷归因 ----------
+
+def analyze_schemathesis_finding(finding: dict) -> dict:
+    """
+    对 Engine B（Schemathesis）检出的契约/模糊测试缺陷进行结构化归因：
+    - ST101 ServerError -> critical 真接口崩溃 Bug (true_api_bug)
+    - ST108 JsonSchemaError -> high 响应结构违背 OpenAPI 契约 (true_api_bug)
+    - ST103/ST105/ST202 -> medium OpenAPI 规范与实现漂移 (spec_drift)
+    """
+    code = str(finding.get("code") or "")
+    ftype = str(finding.get("type") or "")
+    endpoint = str(finding.get("endpoint") or "")
+    status_code = finding.get("status_code")
+    msg = str(finding.get("message") or finding.get("title") or "")
+    curl_cmd = str(finding.get("curl_command") or "")
+
+    if code == "ST101" or ftype == "ServerError" or (isinstance(status_code, int) and status_code >= 500):
+        return _normalize_analysis({
+            "category": "api_defect",
+            "attribution": "true_api_bug",
+            "bug_type": "server_error_5xx",
+            "severity": "critical",
+            "confidence": 0.96,
+            "root_cause": f"Schemathesis 模糊测试在 {endpoint} 触发服务端 5xx 崩溃（HTTP {status_code}）",
+            "evidence": [f"code={code}", f"endpoint={endpoint}", msg[:260]],
+            "recommended_action": "排查服务端异常处理与空值/边界校验，使用附带 cURL 复现并修复",
+            "repair_allowed": False,
+            "curl_command": curl_cmd,
+        })
+
+    if code == "ST108" or ftype == "JsonSchemaError":
+        return _normalize_analysis({
+            "category": "api_defect",
+            "attribution": "true_api_bug",
+            "bug_type": "response_schema_violation",
+            "severity": "high",
+            "confidence": 0.93,
+            "root_cause": f"接口 {endpoint} 返回体结构违背 OpenAPI Schema 契约",
+            "evidence": [f"code={code}", f"endpoint={endpoint}", msg[:300]],
+            "recommended_action": "对齐接口响应结构与 OpenAPI Schema 定义，避免客户端反序列化异常",
+            "repair_allowed": False,
+            "curl_command": curl_cmd,
+        })
+
+    if code in ("ST202", "ST105", "ST103") or ftype in (
+        "RejectedPositiveData", "UndefinedContentType", "UndefinedStatusCode"
+    ):
+        return _normalize_analysis({
+            "category": "api_defect",
+            "attribution": "spec_drift",
+            "bug_type": "openapi_spec_drift",
+            "severity": "medium",
+            "confidence": 0.85,
+            "root_cause": f"接口 {endpoint} 存在 OpenAPI 规范与实现漂移（{ftype}/{code}）",
+            "evidence": [f"code={code}", f"endpoint={endpoint}", msg[:260]],
+            "recommended_action": "补全 OpenAPI required/Content-Type/status 声明或修正服务端错误响应格式",
+            "repair_allowed": False,
+            "curl_command": curl_cmd,
+        })
+
+    return _normalize_analysis({
+        "category": "api_defect",
+        "attribution": "true_api_bug",
+        "bug_type": ftype.lower() or "contract_violation",
+        "severity": str(finding.get("severity") or "medium"),
+        "confidence": 0.82,
+        "root_cause": f"Schemathesis 在 {endpoint} 检出契约异常：{finding.get('title', ftype)}",
+        "evidence": [f"code={code}", f"endpoint={endpoint}", msg[:260]],
+        "recommended_action": "使用附带 cURL 复现并核对 OpenAPI 契约与服务端实现",
+        "repair_allowed": False,
+        "curl_command": curl_cmd,
+    })
 
 
 # ---------- LLM 分析 ----------
@@ -196,8 +432,7 @@ def _build_user_prompt(failure, test_code, test_case, api_spec):
 请严格基于以上证据输出分类 JSON。"""
 
 
-def _llm_analysis(failure, test_code, test_case, api_spec, llm_call):
-    """调用 LLM 进行失败分析"""
+def _llm_analysis(failure, test_code, test_case, api_spec, llm_call, curl_cmd=""):
     user_prompt = _build_user_prompt(failure, test_code, test_case, api_spec)
     response_text = llm_call(
         _SYSTEM_PROMPT,
@@ -205,7 +440,11 @@ def _llm_analysis(failure, test_code, test_case, api_spec, llm_call):
         temperature=config.LLM_TEMPERATURE_ANALYSIS,
         response_format={"type": "json_object"},
     )
+    if isinstance(response_text, tuple) and len(response_text) == 2:
+        response_text = response_text[0]
     parsed = config.parse_lenient_json(response_text) or {}
+    if curl_cmd and not parsed.get("curl_command"):
+        parsed["curl_command"] = curl_cmd
     return _normalize_analysis(parsed)
 
 
@@ -217,40 +456,27 @@ def analyze_failure(
     test_case: dict | None = None,
     api_spec: dict | None = None,
     llm_call=None,
+    base_url: str | None = None,
 ) -> dict:
     """
-    分析单条 pytest 失败
-
-    参数:
-        failure: 失败用例 dict，至少包含 message/traceback 字段
-        test_code: 当前测试代码字符串
-        test_case: 对应的 Test Case JSON（可选）
-        api_spec: 对应的 API Schema（可选）
-        llm_call: 可选的 LLM 调用函数，签名为
-                  (system_prompt, user_prompt, temperature=, response_format=) -> str
-                  为 None 时使用 test_case_generator.call_llm_api
-
-    返回:
-        {
-            "category": str,
-            "confidence": float,
-            "root_cause": str,
-            "evidence": [str],
-            "recommended_action": str,
-            "repair_allowed": bool
-        }
+    分析单条 pytest 失败，返回结构化归因结论（含 category / attribution / curl_command / repair_allowed）。
     """
     if not isinstance(failure, dict):
         raise ValueError("failure 必须是 dict")
 
     # 1. 确定性预检优先
-    det = _deterministic_analysis(failure, test_code)
+    det = _deterministic_analysis(
+        failure, test_code, test_case=test_case, api_spec=api_spec, base_url=base_url
+    )
     if det is not None:
         return det
 
+    curl_cmd = extract_or_build_curl(
+        failure, test_case=test_case, api_spec=api_spec, base_url=base_url
+    )
+
     # 2. 需 LLM 分析
     if llm_call is None:
-        # 无 API Key 时不得伪造，直接输出 unknown
         if not config.has_llm_api_key():
             return _normalize_analysis({
                 "category": "unknown",
@@ -259,12 +485,13 @@ def analyze_failure(
                 "evidence": ["确定性预检未命中", "OPENAI_API_KEY 不可用"],
                 "recommended_action": "配置 OPENAI_API_KEY 后重试，或人工分析",
                 "repair_allowed": False,
+                "curl_command": curl_cmd,
             })
         from .test_case_generator import call_llm_api
         llm_call = call_llm_api
 
     try:
-        result = _llm_analysis(failure, test_code, test_case, api_spec, llm_call)
+        result = _llm_analysis(failure, test_code, test_case, api_spec, llm_call, curl_cmd=curl_cmd)
     except Exception as e:
         result = _normalize_analysis({
             "category": "unknown",
@@ -273,17 +500,6 @@ def analyze_failure(
             "evidence": [f"LLM 异常: {e}"],
             "recommended_action": "人工分析",
             "repair_allowed": False,
+            "curl_command": curl_cmd,
         })
     return result
-
-
-if __name__ == "__main__":
-    # 自测入口：演示一个 NameError 确定性命中
-    sample_failure = {
-        "name": "test_demo",
-        "status": "failed",
-        "message": "NameError: name 'respnose' is not defined",
-        "traceback": "Traceback (most recent call last):\n  File 'test_demo.py', line 5, in test_demo\n    assert respnose.status_code == 200\nNameError: name 'respnose' is not defined",
-    }
-    print(json.dumps(analyze_failure(sample_failure, "assert respnose.status_code == 200"),
-                     ensure_ascii=False, indent=2))
