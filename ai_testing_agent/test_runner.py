@@ -19,6 +19,40 @@ import json
 import subprocess
 import xml.etree.ElementTree as ET
 
+from .idempotency_tester import compute_latency_percentiles
+
+
+def parse_latency_log(log_path: str) -> dict:
+    """
+    解析 pytest 子进程写入的接口响应耗时 JSONL 日志，输出整体与按接口分组的 Avg / P50 / P95 / Max 统计。
+    """
+    all_ms: list[float] = []
+    by_ep: dict[str, list[float]] = {}
+    if log_path and os.path.exists(log_path):
+        with open(log_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict) or "elapsed_ms" not in rec:
+                    continue
+                ms = float(rec["elapsed_ms"])
+                ep = str(rec.get("endpoint") or "UNKNOWN")
+                all_ms.append(ms)
+                by_ep.setdefault(ep, []).append(ms)
+
+    return {
+        "overall": compute_latency_percentiles(all_ms),
+        "by_endpoint": {
+            ep: compute_latency_percentiles(vals)
+            for ep, vals in sorted(by_ep.items())
+        },
+    }
+
 
 def parse_junit_report(xml_file: str) -> dict:
     """
@@ -164,6 +198,9 @@ def run_pytest(
     base_url: str | None = None,
     report_dir: str = "reports",
     timeout: int = 120,
+    allure_dir: str | None = None,
+    workers: str | int | None = None,
+    sut_db_path: str | None = None,
 ) -> dict:
     """
     使用当前 Python 解释器运行 pytest 并返回结构化报告
@@ -212,6 +249,10 @@ def run_pytest(
         "stderr": "",
         "junit_xml": "",
         "report_json": "",
+        "allure_dir": "",
+        "workers": str(workers) if workers is not None else None,
+        "latency_stats": {"overall": compute_latency_percentiles([]), "by_endpoint": {}},
+        "test_duration_stats": compute_latency_percentiles([]),
         "error": None,
     }
 
@@ -229,23 +270,37 @@ def run_pytest(
 
     os.makedirs(report_dir, exist_ok=True)
     junit_xml = os.path.abspath(os.path.join(report_dir, "pytest_result.xml"))
-    # 清理旧 XML，避免解析到陈旧报告
-    if os.path.exists(junit_xml):
-        try:
-            os.remove(junit_xml)
-        except OSError:
-            pass
+    latency_log = os.path.abspath(os.path.join(report_dir, "latency_events.jsonl"))
+    # 清理旧 XML 与旧延迟日志，避免混入陈旧报告
+    for old_path in (junit_xml, latency_log):
+        if os.path.exists(old_path):
+            try:
+                os.remove(old_path)
+            except OSError:
+                pass
 
     env = os.environ.copy()
     if base_url:
         env["TEST_BASE_URL"] = base_url
+    env["TEST_LATENCY_LOG"] = latency_log
+    if sut_db_path:
+        env["SUT_DB_PATH"] = os.path.abspath(sut_db_path)
 
+    basetemp_dir = os.path.abspath(os.path.join(report_dir, ".pytest_tmp"))
     cmd = [
         sys.executable, "-m", "pytest",
         test_target,
         "-q",
+        f"--basetemp={basetemp_dir}",
         f"--junitxml={junit_xml}",
     ]
+    if workers is not None and str(workers).strip() not in ("", "0", "1"):
+        cmd.extend(["-n", str(workers).strip()])
+    if allure_dir:
+        abs_allure = os.path.abspath(allure_dir)
+        os.makedirs(abs_allure, exist_ok=True)
+        cmd.append(f"--alluredir={abs_allure}")
+        result["allure_dir"] = abs_allure
 
     start = time.time()
     try:
@@ -296,6 +351,11 @@ def run_pytest(
     for k in ("total", "passed", "failed", "errors", "skipped",
               "duration", "pass_rate", "test_cases"):
         result[k] = parsed[k]
+
+    # 聚合接口响应 Avg/P95 延迟 + 用例耗时分布
+    result["latency_stats"] = parse_latency_log(latency_log)
+    tc_ms = [float(tc.get("duration", 0.0)) * 1000.0 for tc in parsed.get("test_cases") or []]
+    result["test_duration_stats"] = compute_latency_percentiles(tc_ms)
 
     # success = runner 流程正常完成（即使有测试失败也 True）
     # 仅当 pytest 进程完成且 XML 解析成功即视为 True
